@@ -3,11 +3,17 @@ returns a ``RigCalibration``. Each step is also callable on its own (``scripts/*
 
 Steps
   1 camera   stereo sees the sponge (known size): top plane + outline -> T_W_C  (no fiducials)
-  2 arms     per arm: automatic tool sweep, stereo tracks its colour marker (optional operator
-             touches on known points)                    -> T_W_B, marker offset, FK correction
-  3 force    tare, then known weights on the sponge     -> channel offsets / gains
+  2 force    tare, then known weights on the sponge     -> channel offsets / gains
+  3 arms     per arm: the operator holds the tool tip lightly on the 4 sponge top corners
+             (hand-guided / teleoperated / jogged); FK tip <-> known corner -> T_W_B; the
+             stereo sticker at each touch -> marker offset + check of the touched corner.
+             No arm motion by the program until the registration exists.
+             (arm_method "sweep": the older automatic marker sweep, no touches)
   4 surface  stereo SGBM on the sponge + force-detected probe contacts -> top plane
   5 foam     slow presses: force vs indentation, FK vs stereo tip -> F = k d^n, compliance c
+
+A rig that has ``on_calibration(kind, name, value)`` (the SafeRig of ``safety.py``) is told
+each result as soon as it exists, so its checks use the registration from then on.
 """
 from __future__ import annotations
 
@@ -26,11 +32,12 @@ from .calibration import (
     fit_force_channels,
     fit_stiffness,
     solve_arm,
+    solve_arm_touch,
     solve_surface,
 )
 from .geometry import Plane, T_from_vec, apply_T, make_T, vec_from_T
-from .io.base import ArmIO, RigIO
-from .sponge_pose import SpongeModel, SpongePoseError
+from .io.base import ArmIO, RigIO, SafetyError
+from .sponge_pose import SpongeModel, SpongePoseError, corners_W
 from .sponge_pose import estimate as estimate_sponge_pose
 from .stereo import StereoCamera
 from .vision import HSVRange, locate_blobs, surface_points
@@ -45,6 +52,8 @@ class ProcedureConfig:
     marker_hsv: dict[str, HSVRange]                 # arm -> tool-marker colour
     sponge_hsv: HSVRange
     sponge: SpongeModel = SpongeModel()             # known sponge size + which side the camera is on
+    arm_method: str = "touch"                       # "touch" (4 corner touches) or "sweep"
+    touch_f_max: float = 0.5                        # a touch pressing harder than this is repeated [N]
     sweep_half: float = 0.022                       # sweep box half-size around the start pose [m]
     sweep_n: int = 40
     sweep_tilt_deg: float = 25.0
@@ -75,10 +84,16 @@ def marker_W(rig: RigIO, cfg: ProcedureConfig, arm: str, T_W_C: np.ndarray, fram
 
 def servo_path(rig: RigIO, arm: ArmIO, T_from: np.ndarray, T_to: np.ndarray, speed: float = 0.02,
                on_tick=None) -> None:
-    """Interpolate a base-frame pose move and stream it with servo_cp (slerp + linear)."""
+    """Interpolate a base-frame pose move and stream it with servo_cp (slerp + linear).
+
+    An arm with ``v_max`` / ``w_max`` attributes (SafeArm) caps the speed and turn rate.
+    """
+    speed = min(speed, 0.9 * getattr(arm, "v_max", speed))
+    w = 0.9 * getattr(arm, "w_max", np.radians(30.0))
     d = np.linalg.norm(T_to[:3, 3] - T_from[:3, 3])
-    n = max(2, int(np.ceil(d / (speed * DT))))
     rots = Rotation.from_matrix(np.stack([T_from[:3, :3], T_to[:3, :3]]))
+    ang = (rots[0].inv() * rots[1]).magnitude()
+    n = max(2, int(np.ceil(d / (speed * DT))), int(np.ceil(ang / (w * DT))))
     from scipy.spatial.transform import Slerp
     sl = Slerp([0, 1], rots)
     for s in np.linspace(0, 1, n)[1:]:
@@ -91,6 +106,24 @@ def servo_path(rig: RigIO, arm: ArmIO, T_from: np.ndarray, T_to: np.ndarray, spe
 
 def pose_in_base(cal: ArmCalibration, p_W: np.ndarray, R_B_E: np.ndarray) -> np.ndarray:
     return make_T(R_B_E, cal.world_to_base(p_W))
+
+
+def notify(rig: RigIO, kind: str, name: str | None, value) -> None:
+    hook = getattr(rig, "on_calibration", None)
+    if hook is not None:
+        hook(kind, name, value)
+
+
+def corner_names(cfg: ProcedureConfig, T_W_C: np.ndarray | None) -> list[str]:
+    """Human description of each top corner (corners_W order) as seen in the left image."""
+    C = corners_W(cfg.sponge)
+    if T_W_C is None:
+        return [f"x {c[0] * 1e3:+.0f} mm, y {c[1] * 1e3:+.0f} mm" for c in C]
+    from .geometry import inv_T
+    uv = cfg.cam.project(apply_T(inv_T(T_W_C), C))
+    mu, mv = np.median(uv, axis=0)
+    return [f"{'far' if v < mv else 'near'}-{'left' if u < mu else 'right'} as seen from the camera"
+            for u, v in uv]
 
 
 # ------------------------------------------------------------------ steps
@@ -127,7 +160,72 @@ def _sweep_rotation(cfg: ProcedureConfig, rng: np.random.Generator) -> np.ndarra
 
 
 def step_arm(rig: RigIO, cfg: ProcedureConfig, name: str, T_W_C: np.ndarray,
-             rng: np.random.Generator | None = None) -> tuple[ArmCalibration, list[ArmObservation]]:
+             force: ForceCalibration | None = None) -> tuple[ArmCalibration, list[ArmObservation]]:
+    if cfg.arm_method == "touch":
+        cal, obs = step_arm_touch(rig, cfg, name, T_W_C, force)
+    elif cfg.arm_method == "sweep":
+        cal, obs = step_arm_sweep(rig, cfg, name, T_W_C)
+    else:
+        raise ValueError(f"unknown arm_method {cfg.arm_method!r} (touch | sweep)")
+    if cal.stats.get("status") != "FAIL":
+        notify(rig, "arm", name, cal)
+    return cal, obs
+
+
+def step_arm_touch(rig: RigIO, cfg: ProcedureConfig, name: str, T_W_C: np.ndarray | None,
+                   force: ForceCalibration | None = None) -> tuple[ArmCalibration, list[ArmObservation]]:
+    """Operator holds the tool tip on the 4 sponge top corners (+ optional extra points).
+
+    The program sends no command until the registration exists; then it lifts the tip 15 mm
+    straight up and returns to the pose the arm had before the step (only if the fit passed).
+    """
+    arm = rig.arms[name]
+    T0 = arm.measured_cp()
+    C = corners_W(cfg.sponge)
+    names = corner_names(cfg, T_W_C)
+    pts = [(f"corner {k + 1}", C[k], names[k], k) for k in range(4)]
+    pts += [(f"point {k + 1}", np.asarray(p, float), "extra touch point", None)
+            for k, p in enumerate(cfg.touch_points_W.get(name, []))]
+    f0 = force.fz(rig.force.read()) if force is not None else 0.0
+    touches, markers, obs = [], [], []
+    for label, p, where, k in pts:
+        task = {"kind": "touch", "arm": name, "point_W": p, "label": label,
+                "corner": None if k is None else (int(np.sign(p[0])), int(np.sign(p[1]))),
+                "text": f"{name}: put the tool tip LIGHTLY on {label} ({where}, W {np.round(p * 1e3, 1)} mm) "
+                        "and hold it there"}
+        for _ in range(5):
+            rig.operator(task)
+            fz = force.fz(rig.force.read()) - f0 if force is not None else None
+            if fz is None or fz <= cfg.touch_f_max:
+                break
+            task = {**task, "text": f"{name}: Fz {fz:.2f} N at {label}: pressing too hard (max "
+                                    f"{cfg.touch_f_max} N). Lift slightly and hold"}
+        else:
+            raise CalibrationError(f"{name}: {label} touched too hard five times")
+        T = arm.measured_cp()
+        touches.append(ArmObservation(T, p, "touch", 0.0007))
+        m = marker_W(rig, cfg, name, T_W_C) if T_W_C is not None else None
+        markers.append(None if m is None else ArmObservation(T, m, "marker", 0.0008))
+        obs += [touches[-1]] + ([markers[-1]] if m is not None else [])
+    rig.operator({"kind": "release", "arm": name,
+                  "text": f"{name}: let go of the arm and keep clear (it will lift 15 mm and return slowly)"})
+    cal = solve_arm_touch(touches, markers, [p[0] for p in pts], C)
+    if cal.stats["status"] == "FAIL":
+        rig.operator({"kind": "release", "arm": name,
+                      "text": f"{name}: registration FAILED ({'; '.join(cal.stats['warnings'])}). The program will "
+                              "not move this arm: move it clear by hand"})
+        return cal, obs
+    notify(rig, "arm", name, cal)
+    T = arm.measured_cp()
+    up = make_T(T[:3, :3], cal.world_to_base(cal.tip_W(T) + [0.0, 0.0, 0.015]))
+    servo_path(rig, arm, T, up, speed=0.01)
+    servo_path(rig, arm, up, T0, speed=0.02)
+    rig.step(0.2)
+    return cal, obs
+
+
+def step_arm_sweep(rig: RigIO, cfg: ProcedureConfig, name: str, T_W_C: np.ndarray,
+                   rng: np.random.Generator | None = None) -> tuple[ArmCalibration, list[ArmObservation]]:
     """Coarse-to-fine sweep (no fiducials, no operator needed), then optional touches.
 
     1. coarse: half the poses in a base-frame box around the current (parked) pose;
@@ -227,7 +325,11 @@ def press(rig: RigIO, cfg: ProcedureConfig, cal: ArmCalibration, force: ForceCal
     try:
         while z > top_guess - 0.015:
             z -= cfg.press_speed * DT
-            arm.servo_cp(pose_in_base(cal, np.r_[xy, z], R_B_E))
+            try:
+                arm.servo_cp(pose_in_base(cal, np.r_[xy, z], R_B_E))
+            except SafetyError as e:
+                log.aborted = f"command refused: {e}"
+                break
             rig.step(DT)
             fz = force.fz(rig.force.read())
             if not np.isfinite(fz) or fz > cfg.press_f_abort:
@@ -306,12 +408,16 @@ def step_surface_and_foam(rig: RigIO, cfg: ProcedureConfig, cal: ArmCalibration,
 def calibrate(rig: RigIO, cfg: ProcedureConfig, arms: list[str] | None = None) -> RigCalibration:
     warnings = []
     T_W_C, cam_stats = step_camera(rig, cfg)
+    notify(rig, "camera", None, T_W_C)
+    force = step_force(rig, cfg)
+    notify(rig, "force", None, force)
     arm_cals = {}
     for name in arms or list(rig.arms):
-        cal, _ = step_arm(rig, cfg, name, T_W_C)
+        cal, _ = step_arm(rig, cfg, name, T_W_C, force)
         arm_cals[name] = cal
         warnings += [f"{name}: {w}" for w in cal.stats.get("warnings", [])]
-    force = step_force(rig, cfg)
+    if arm_cals[cfg.probe_arm].stats.get("status") == "FAIL":
+        raise CalibrationError(f"{cfg.probe_arm} registration failed: {arm_cals[cfg.probe_arm].stats['warnings']}")
     plane, sstats, force = step_surface_and_foam(rig, cfg, arm_cals[cfg.probe_arm], force, T_W_C)
     if force.stats.get("compliance_warning"):
         warnings.append(force.stats["compliance_warning"])

@@ -33,10 +33,7 @@ except ImportError as e:  # pragma: no cover - only on machines with ROS2
 import cv2
 
 from ..geometry import make_T
-
-
-class SafetyError(RuntimeError):
-    pass
+from .base import SafetyError
 
 
 def pose_to_T(msg, scale: float) -> np.ndarray:

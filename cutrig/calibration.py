@@ -35,6 +35,7 @@ from .geometry import (
     apply_T_batch,
     fit_plane,
     inv_T,
+    kabsch,
     robust_kabsch,
     vec_from_T,
 )
@@ -43,6 +44,7 @@ VERSION = 1
 # Acceptance thresholds (OK below the first value, FAIL above the second).
 CAMERA_OUTLINE_PX = (1.0, 2.5)     # sponge outline fit residual
 ARM_RMS_MM = (1.5, 4.0)
+ARM_TOUCH_MM = (1.0, 2.5)          # residual of the corner-touch fit
 SURFACE_RMS_MM = (1.0, 3.0)
 
 
@@ -168,6 +170,94 @@ def solve_arm(obs: list[ArmObservation], T_W_B0: np.ndarray | None = None,
                  "touch_rms_mm": 1e3 * float(np.sqrt(np.mean(np.sum(final[inl & ~is_marker] ** 2, axis=1))))
                  if (inl & ~is_marker).any() else None,
                  "corrected": cal.correction is not None, "status": grade(1e3 * rms, ARM_RMS_MM),
+                 "warnings": warnings, "notes": notes}
+    return cal
+
+
+def solve_arm_touch(touches: list[ArmObservation], markers: list[ArmObservation | None] | None = None,
+                    labels: list[str] | None = None, corners_W: np.ndarray | None = None) -> ArmCalibration:
+    """Arm registration from tool-tip touches on known points (the sponge top corners).
+
+    A touch pairs the FK tip p_B (``measured_cp`` of a tip-frame tool) with the known point p_W:
+    T_W_B is the rigid least-squares fit (Kabsch) of >= 3 non-collinear pairs, so commands in W
+    go to the arm through ``world_to_base`` (the arm's own IK does the rest). No arm motion and
+    no orientation variety are needed.
+    Marker offset (for the stereo tip feedback): the sticker seen at a touch gives
+    o_E = R_W_E^T (m_W - p_W) with R_W_E = R_W_B R_B_E; median over the touches.
+    Checks: fit residuals, pairwise distances vs the known ones, touch order (best permutation),
+    and, where the sticker was seen, that it lies nearest to the touched corner: a rectangle fits
+    just as well rotated by 180 deg, only the camera tells the corners apart.
+    """
+    n = len(touches)
+    labels = labels or [f"touch {k + 1}" for k in range(n)]
+    markers = list(markers) if markers is not None else [None] * n
+    if n < 3:
+        raise CalibrationError(f"arm touch registration: need >= 3 touches, got {n}")
+    Ts = np.array([o.T_B_E for o in touches])
+    pB, pW = Ts[:, :3, 3], np.array([o.p_W for o in touches])
+    if np.linalg.svd(pW - pW.mean(0), compute_uv=False)[1] < 0.01:
+        raise CalibrationError("touch points are (nearly) collinear: the rotation is not determined")
+    warnings, notes, fail = [], [], False
+    T = kabsch(pB, pW)
+    res = np.linalg.norm(apply_T(T, pB) - pW, axis=1)
+    rms = float(np.sqrt(np.mean(res ** 2)))
+    iu = np.triu_indices(n, 1)
+    dB = np.linalg.norm(pB[:, None] - pB[None], axis=2)[iu]
+    dW = np.linalg.norm(pW[:, None] - pW[None], axis=2)[iu]
+    side_err = float(np.abs(dB - dW).max())
+    order = "ok"
+    if n <= 6 and rms > 1e-3 * ARM_TOUCH_MM[0]:
+        from itertools import permutations
+        best = min(permutations(range(n)), key=lambda q: np.sqrt(np.mean(np.sum(
+            (apply_T(kabsch(pB, pW[list(q)]), pB) - pW[list(q)]) ** 2, axis=1))))
+        q = list(best)
+        rms_q = float(np.sqrt(np.mean(np.sum((apply_T(kabsch(pB, pW[q]), pB) - pW[q]) ** 2, axis=1))))
+        if q != list(range(n)) and rms_q < 0.5 * rms:
+            order = "the touches fit as " + ", ".join(f"{labels[k]}->{labels[j]}" for k, j in enumerate(q) if k != j)
+            warnings.append(f"touch order looks wrong: {order} (fit {1e3 * rms_q:.1f} vs {1e3 * rms:.1f} mm)")
+            fail = True
+    # marker offset + camera check of the touched corners
+    offs, corner_check = [], []
+    for k, m in enumerate(markers):
+        if m is None:
+            corner_check.append(f"{labels[k]}: sticker not seen")
+            continue
+        R_W_E = T[:3, :3] @ Ts[k][:3, :3]
+        offs.append(R_W_E.T @ (np.asarray(m.p_W) - pW[k]))
+        if corners_W is not None:
+            C = np.asarray(corners_W)
+            is_corner = np.where(np.linalg.norm(C - pW[k], axis=1) < 1e-6)[0]
+            if len(is_corner):
+                j = int(np.argmin(np.linalg.norm(C[:, :2] - np.asarray(m.p_W)[:2], axis=1)))
+                if j != is_corner[0]:
+                    corner_check.append(f"{labels[k]}: sticker seen nearest corner {j + 1}")
+                    warnings.append(f"{labels[k]}: the camera sees the sticker nearest corner {j + 1}: wrong corner "
+                                    "touched, or the camera calibration is turned by 180 deg (check camera_dir_W)")
+                    fail = True
+                else:
+                    corner_check.append(f"{labels[k]}: ok")
+    if offs:
+        offs = np.array(offs)
+        offset = np.median(offs, axis=0)
+        spread = float(np.linalg.norm(offs - offset, axis=1).max())
+        if spread > 0.002:
+            warnings.append(f"marker offset differs by {1e3 * spread:.1f} mm between touches (sticker loose? "
+                            "partly hidden?): vision feedback less reliable")
+    else:
+        offset, spread = np.zeros(3), None
+        warnings.append("tool sticker never seen at the touches: corners not verified by the camera and no marker "
+                        "offset (cut with --no-vision, check the hover test carefully)")
+    if side_err > 0.003:
+        notes.append(f"distances between touched points differ from the known ones by up to {1e3 * side_err:.1f} mm")
+    status = "FAIL" if fail else grade(1e3 * rms, ARM_TOUCH_MM)
+    if status == "OK" and not len(offs):
+        status = "WARN"
+    cal = ArmCalibration(T, offset)
+    cal.stats = {"method": "touch", "n": n, "n_touch": n, "n_marker": len(offs), "rms_mm": 1e3 * rms,
+                 "touch_rms_mm": 1e3 * rms, "max_mm": 1e3 * float(res.max()), "side_err_mm": 1e3 * side_err,
+                 "residual_mm": {labels[k]: 1e3 * float(res[k]) for k in range(n)},
+                 "marker_spread_mm": None if spread is None else 1e3 * spread, "order_check": order,
+                 "corner_check": corner_check, "corrected": False, "status": status,
                  "warnings": warnings, "notes": notes}
     return cal
 

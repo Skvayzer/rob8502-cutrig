@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 from .procedure import ProcedureConfig
+from .safety import SafetyLimits
 from .sponge_pose import SpongeModel
 from .stereo import StereoCamera
 from .vision import HSVRange
@@ -39,4 +40,9 @@ def load_rig_config(path: str | Path) -> tuple[dict, ProcedureConfig]:
     if "touch_points_W" in d:
         cfg.touch_points_W = {a: [tuple(x) for x in v] for a, v in d["touch_points_W"].items()}
     d["hsv"] = hsv
+    SafetyLimits.from_json(d.get("safety"))          # fail early on a typo in the safety section
     return d, cfg
+
+
+def safety_limits(raw: dict) -> SafetyLimits:
+    return SafetyLimits.from_json(raw.get("safety"))

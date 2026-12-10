@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .truth import RigTruth
+from .truth import SPONGE_SIZE, RigTruth
 from .virtual_rig import (
     TOOL_MARKER_BGR,
     LoadCells,
@@ -77,7 +77,12 @@ class VirtualRigIO:
         kind = task["kind"]
         if kind == "touch":
             arm = self.arms[task["arm"]]
-            p = np.asarray(task["point_W"], float) + 0.0004 * self.rng.standard_normal(3)
+            if task.get("corner") is not None:      # the physical top corner (true top, not the nominal one)
+                sx, sy = task["corner"]
+                p = np.array([sx * SPONGE_SIZE[0] / 2, sy * SPONGE_SIZE[1] / 2, self.truth.top])
+            else:
+                p = np.asarray(task["point_W"], float)
+            p = p + 0.0004 * self.rng.standard_normal(3)
             arm.place_true(tool_pose_W(p, arm.t.rcm_W, roll=self.rng.uniform(-0.5, 0.5)))
         elif kind == "load":
             self.weights.append((float(task["weight_N"]), np.asarray(task["xy"], float)))

@@ -9,7 +9,7 @@ import numpy as np
 from .calibration import RigCalibration
 from .controller import CutController, CutParams, Measurement, Phase
 from .geometry import apply_T, make_T
-from .io.base import RigIO
+from .io.base import RigIO, SafetyError
 from .procedure import DT, servo_path
 from .stereo import StereoCamera
 from .vision import HSVRange, locate_blobs
@@ -18,9 +18,6 @@ TARE_MAX_N = 0.3          # |Fz| at tare (calibrated offsets) above this = somet
 TARE_MAX_STD_N = 0.05
 VISION_MAX_AGE = 0.3      # [s] older stereo estimates are dropped
 
-
-class SafetyError(RuntimeError):
-    pass
 
 
 def tare(rig: RigIO, cal: RigCalibration, n: int = 50) -> float:
@@ -95,6 +92,11 @@ def run_cut(rig: RigIO, cal: RigCalibration, cam: StereoCamera, a_xy, b_xy, para
     """
     arm = rig.arms[arm_name]
     acal = cal.arms[arm_name]
+    if acal.stats.get("status") == "FAIL":
+        raise SafetyError(f"{arm_name} registration status FAIL: recalibrate the arm")
+    if params.use_vision and acal.stats.get("n_marker", 1) == 0:
+        raise SafetyError(f"{arm_name}: no tool-marker offset in the calibration (sticker never seen): "
+                          "cut without vision or recalibrate")
     surface = cal.surface.shifted(0.020) if dry_run else cal.surface
     if dry_run:
         from dataclasses import replace

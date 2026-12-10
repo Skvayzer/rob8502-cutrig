@@ -10,6 +10,10 @@ from typing import Protocol
 import numpy as np
 
 
+class SafetyError(RuntimeError):
+    """A command or a sensor reading was refused for safety; the refused command was not sent."""
+
+
 class ArmIO(Protocol):
     name: str
 
@@ -43,8 +47,9 @@ class RigIO(Protocol):
     def operator(self, task: dict) -> None:
         """Ask the operator for a manual action and wait until it is done.
 
-        task["kind"]: "touch" (hold arm task["arm"]'s tip on board corner task["label"] at
-        task["point_W"]), "load" (put task["weight_N"] at task["xy"] on the sponge), "unload",
-        "release" (hand the arm back to the controller). task["text"] is the human message.
-        The real rig prints it and waits for ENTER; the simulator performs it.
+        task["kind"]: "touch" (hold arm task["arm"]'s tip on task["label"] at task["point_W"];
+        task["corner"] = (sx, sy) signs when it is a sponge top corner), "load" (put
+        task["weight_N"] at task["xy"] on the sponge), "unload", "release" (let go of the arm:
+        the program moves it next). task["text"] is the human message. The real rig prints it
+        and waits for ENTER; the simulator performs it.
         """
