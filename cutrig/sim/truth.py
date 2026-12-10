@@ -7,6 +7,8 @@ Errors deliberately put into the simulated hardware:
 - arm FK: a constant base error (what registration absorbs) + 1 % scale + a small
   position-dependent sag (what the affine correction can partly absorb);
 - tool marker offset in the tool frame, unknown to the calibration;
+- tool length: the frame E the arm reports is not at the instrument tip (tool_E: the tip in E,
+  a few mm off like a mis-measured TCP; the Nova 2 flange would be ~0.4 m);
 - instrument compliance (tip deflects under load, cable-driven instruments do);
 - load cells: per-channel gain and offset;
 - sponge: actual top 1.2 mm higher than nominal (real foam thickness is not exact).
@@ -65,6 +67,7 @@ class ArmTruth:
     fk_scale: float = 1.01
     sag: float = 0.0008                 # amplitude of the position-dependent FK error [m]
     compliance: float = 0.0008          # tip deflection per newton [m/N]
+    tool_E: np.ndarray = field(default_factory=lambda: np.zeros(3))   # true tip in the reported frame E
 
 
 @dataclass
@@ -90,10 +93,12 @@ def default_truth(seed: int = 7, top_offset: float = TOP_OFFSET) -> RigTruth:
         # cutter on the right, grasper on the left, both reaching in from behind (+y) like the photo
         "cutter": ArmTruth("cutter", make_T(rot([0, 0, 200]), [0.33, 0.20, 0.05]),
                            rcm_W=np.array([0.11, 0.07, 0.16]), marker_E=np.array([0.0015, -0.001, -0.016]),
-                           fk_err=make_T(rot([0.4, -0.3, 0.5]), [0.0025, -0.0015, 0.002])),
+                           fk_err=make_T(rot([0.4, -0.3, 0.5]), [0.0025, -0.0015, 0.002]),
+                           tool_E=np.array([0.0007, -0.0004, 0.006])),
         "grasper": ArmTruth("grasper", make_T(rot([0, 0, -20]), [-0.33, 0.20, 0.05]),
                             rcm_W=np.array([-0.11, 0.07, 0.16]), marker_E=np.array([-0.001, 0.0015, -0.016]),
-                            fk_err=make_T(rot([-0.3, 0.2, -0.4]), [-0.002, 0.002, -0.0015])),
+                            fk_err=make_T(rot([-0.3, 0.2, -0.4]), [-0.002, 0.002, -0.0015]),
+                            tool_E=np.array([-0.0005, 0.0006, -0.005])),
     }
     return RigTruth(stereo_camera(), T_W_C, arms, top=TOP_NOMINAL + top_offset,
                     cell_gain=1.0 + 0.06 * rng.standard_normal(8), cell_offset=0.3 * rng.standard_normal(8))

@@ -6,7 +6,9 @@ reuses the same arms, renderer and load-cell model but takes forces from SOFA.
 from __future__ import annotations
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
+from ..geometry import make_T
 from .truth import SPONGE_SIZE, RigTruth
 from .virtual_rig import (
     TOOL_MARKER_BGR,
@@ -83,7 +85,13 @@ class VirtualRigIO:
             else:
                 p = np.asarray(task["point_W"], float)
             p = p + 0.0004 * self.rng.standard_normal(3)
-            arm.place_true(tool_pose_W(p, arm.t.rcm_W, roll=self.rng.uniform(-0.5, 0.5)))
+            T = tool_pose_W(p, arm.t.rcm_W, roll=self.rng.uniform(-0.5, 0.5))
+            if task.get("tilt"):            # lean the top of the instrument toward toward_W, tip kept on p
+                u = np.r_[np.asarray(task["tilt"]["toward_W"], float)[:2], 0.0]
+                axis = np.cross([0.0, 0.0, 1.0], u / np.linalg.norm(u))
+                deg = task["tilt"]["deg"] * self.rng.uniform(0.8, 1.2)
+                T = make_T(Rotation.from_rotvec(np.radians(deg) * axis).as_matrix() @ T[:3, :3], T[:3, 3])
+            arm.place_true(T)
         elif kind == "load":
             self.weights.append((float(task["weight_N"]), np.asarray(task["xy"], float)))
         elif kind == "unload":

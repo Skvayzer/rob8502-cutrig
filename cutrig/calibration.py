@@ -45,6 +45,7 @@ VERSION = 1
 CAMERA_OUTLINE_PX = (1.0, 2.5)     # sponge outline fit residual
 ARM_RMS_MM = (1.5, 4.0)
 ARM_TOUCH_MM = (1.0, 2.5)          # residual of the corner-touch fit
+TOOL_SIGMA_MM = (2.0, 4.0)         # 1-sigma of the tool offset fitted from tilted touches
 SURFACE_RMS_MM = (1.0, 3.0)
 
 
@@ -76,6 +77,28 @@ class ArmCalibration:
     marker_offset_E: np.ndarray                  # tool-marker position in the tool frame E [m]
     correction: np.ndarray | None = None         # (4,3) affine residual model in W, or None
     stats: dict = field(default_factory=dict)
+    tool_offset_E: np.ndarray = field(default_factory=lambda: np.zeros(3))   # software TCP for set_tool [m]
+    R_ref_B: np.ndarray | None = None            # instrument orientation at the touches
+    tool_cov: np.ndarray | None = None           # 3x3 covariance of tool_offset_E [m^2]; None = unknown
+
+    @property
+    def tool_sigma(self) -> float:
+        """Largest 1-sigma of the tool offset [m] (inf when unknown)."""
+        if self.tool_cov is None:
+            return np.inf
+        return float(np.sqrt(max(np.linalg.eigvalsh(self.tool_cov).max(), 0.0)))
+
+    def tool_tip_error(self, R_B_E: np.ndarray, k: float = 3.0) -> float:
+        """k-sigma tip position error at orientation R_B_E from the tool-offset uncertainty [m].
+
+        The registration absorbed the tool error at the touch orientation R_ref_B, so at R the
+        tip is off by (R - R_ref) eps, eps ~ N(0, tool_cov) (eps in E)."""
+        if self.R_ref_B is None:
+            return 0.0
+        if self.tool_cov is None:
+            return np.inf
+        M = np.asarray(R_B_E) - self.R_ref_B
+        return float(k * np.sqrt(max(np.linalg.eigvalsh(M @ self.tool_cov @ M.T).max(), 0.0)))
 
     def tip_W(self, T_B_E: np.ndarray, point_E: np.ndarray | None = None) -> np.ndarray:
         """World position of a tool point (default the tip) for an FK pose, with correction."""
@@ -98,13 +121,18 @@ class ArmCalibration:
     def to_json(self) -> dict:
         return {"T_W_B": self.T_W_B.tolist(), "marker_offset_E": self.marker_offset_E.tolist(),
                 "correction": None if self.correction is None else self.correction.tolist(),
+                "tool_offset_E": np.asarray(self.tool_offset_E, float).tolist(),
+                "R_ref_B": None if self.R_ref_B is None else np.asarray(self.R_ref_B).tolist(),
+                "tool_cov": None if self.tool_cov is None else np.asarray(self.tool_cov).tolist(),
                 "stats": self.stats}
 
     @staticmethod
     def from_json(d: dict) -> ArmCalibration:
-        c = d.get("correction")
+        c, r, v = d.get("correction"), d.get("R_ref_B"), d.get("tool_cov")
         return ArmCalibration(np.array(d["T_W_B"]), np.array(d["marker_offset_E"]),
-                              None if c is None else np.array(c), d.get("stats", {}))
+                              None if c is None else np.array(c), d.get("stats", {}),
+                              np.array(d.get("tool_offset_E", [0.0, 0.0, 0.0]), float),
+                              None if r is None else np.array(r), None if v is None else np.array(v))
 
 
 def _arm_residuals(x, Ts, pW, is_marker, sig):
@@ -174,68 +202,144 @@ def solve_arm(obs: list[ArmObservation], T_W_B0: np.ndarray | None = None,
     return cal
 
 
-def solve_arm_touch(touches: list[ArmObservation], markers: list[ArmObservation | None] | None = None,
-                    labels: list[str] | None = None, corners_W: np.ndarray | None = None) -> ArmCalibration:
-    """Arm registration from tool-tip touches on known points (the sponge top corners).
+def _pivot_linear(R: np.ndarray, p: np.ndarray, g: np.ndarray, sig: np.ndarray,
+                  prior_sigma: float) -> np.ndarray:
+    """Tool offset d from touches that share a point (multi-point pivot calibration).
 
-    A touch pairs the FK tip p_B (``measured_cp`` of a tip-frame tool) with the known point p_W:
-    T_W_B is the rigid least-squares fit (Kabsch) of >= 3 non-collinear pairs, so commands in W
-    go to the arm through ``world_to_base`` (the arm's own IK does the rest). No arm motion and
-    no orientation variety are needed.
-    Marker offset (for the stereo tip feedback): the sticker seen at a touch gives
-    o_E = R_W_E^T (m_W - p_W) with R_W_E = R_W_B R_B_E; median over the touches.
-    Checks: fit residuals, pairwise distances vs the known ones, touch order (best permutation),
-    and, where the sticker was seen, that it lies nearest to the touched corner: a rectangle fits
-    just as well rotated by 180 deg, only the camera tells the corners apart.
+    A tip held still on one point while the instrument tilts: R_i d + p_i = q_g for every touch
+    i of point g, linear in (d, q_g). Points touched once carry no information on d. The weak
+    prior d ~ 0 +- prior_sigma keeps directions without tilt information at the prior.
+    """
+    groups = [j for j in np.unique(g) if np.sum(g == j) >= 2]
+    rows, rhs = [np.eye(3) / prior_sigma], [np.zeros(3)]
+    for k, j in enumerate(groups):
+        for i in np.where(g == j)[0]:
+            A = np.zeros((3, 3 + 3 * len(groups)))
+            A[:, :3], A[:, 3 + 3 * k:6 + 3 * k] = R[i], -np.eye(3)
+            rows.append(A / sig[i])
+            rhs.append(-p[i] / sig[i])
+    n = 3 + 3 * len(groups)
+    A = np.vstack([np.pad(r, ((0, 0), (0, n - r.shape[1]))) for r in rows])
+    return np.linalg.lstsq(A, np.concatenate(rhs), rcond=None)[0][:3]
+
+
+def _group_tilt_deg(R: np.ndarray) -> float:
+    """Largest rotation between two touches of one point [deg] (0 for a single touch)."""
+    best = 0.0
+    for a in range(len(R)):
+        for b in range(a + 1, len(R)):
+            c = np.clip((np.trace(R[a].T @ R[b]) - 1) / 2, -1.0, 1.0)
+            best = max(best, float(np.degrees(np.arccos(c))))
+    return best
+
+
+def solve_arm_touch(touches: list[ArmObservation], markers: list[ArmObservation | None] | None = None,
+                    labels: list[str] | None = None, corners_W: np.ndarray | None = None,
+                    tool_E0: np.ndarray | None = None, tool_prior_sigma: float = 0.1) -> ArmCalibration:
+    """Arm registration and tool length from tip touches (the sponge top corners, tilted).
+
+    Each touch pairs the pose the arm reports, T_B_E (its frame E: flange or controller tool,
+    with the software tool offset tool_E0 already applied), with a known point p_W. Touches
+    with the same label are the same point (the instrument tilted between them). The real tip
+    sits at an unknown offset d in E, so
+
+        p_W = T_W_B (R_B_E d + p_B_E)          for every touch
+
+    and the solve is: d from the tilted groups alone (linear multi-point pivot, no initial
+    guess), T_W_B by Kabsch on the tips, then both refined jointly (least squares). Points with
+    a NaN p_W are pivot points at an unknown place (a rigid screw head is the most accurate).
+    d is observable only from tilts about two different axes: its 1-sigma (tool_sigma) comes
+    from the fit covariance and the safety layer limits how far the instrument may turn from
+    its touch orientation while the tool length is uncertain. Without tilts, d stays at the
+    prior and T_W_B absorbs the error at the touch orientation.
+    The marker offset (sticker relative to the tip in E) and the checks (residuals, distances,
+    touch order, camera corner check: a rectangle fits just as well rotated by 180 deg) are as
+    before, on the per-point mean tips.
     """
     n = len(touches)
-    labels = labels or [f"touch {k + 1}" for k in range(n)]
+    labels = list(labels) if labels is not None else [f"touch {k + 1}" for k in range(n)]
     markers = list(markers) if markers is not None else [None] * n
-    if n < 3:
-        raise CalibrationError(f"arm touch registration: need >= 3 touches, got {n}")
+    tool0 = np.zeros(3) if tool_E0 is None else np.asarray(tool_E0, float)
     Ts = np.array([o.T_B_E for o in touches])
-    pB, pW = Ts[:, :3, 3], np.array([o.p_W for o in touches])
-    if np.linalg.svd(pW - pW.mean(0), compute_uv=False)[1] < 0.01:
+    R, p = Ts[:, :3, :3], Ts[:, :3, 3]
+    sig = np.array([o.sigma for o in touches], float)
+    pW_all = np.array([o.p_W for o in touches], float)
+    names = list(dict.fromkeys(labels))
+    g = np.array([names.index(lab) for lab in labels])
+    known = [j for j in range(len(names)) if np.all(np.isfinite(pW_all[g == j][0]))]
+    free = [j for j in range(len(names)) if j not in known]
+    if len(known) < 3:
+        raise CalibrationError(f"arm touch registration: need >= 3 known points, got {len(known)}")
+    PW = np.array([pW_all[g == j][0] for j in known])
+    if np.linalg.svd(PW - PW.mean(0), compute_uv=False)[1] < 0.01:
         raise CalibrationError("touch points are (nearly) collinear: the rotation is not determined")
-    warnings, notes, fail = [], [], False
-    T = kabsch(pB, pW)
-    res = np.linalg.norm(apply_T(T, pB) - pW, axis=1)
+    tilt = {names[j]: _group_tilt_deg(R[g == j]) for j in range(len(names))}
+    # 1) tool offset from the tilts, 2) Kabsch on the tips, 3) joint refinement
+    d = _pivot_linear(R, p, g, sig, tool_prior_sigma)
+    tips = p + np.einsum("nij,j->ni", R, d)
+    T = kabsch(np.array([tips[g == j].mean(0) for j in known]), PW)
+    Q0 = np.array([tips[g == j].mean(0) for j in free]).reshape(-1, 3)
+    kidx = {j: k for k, j in enumerate(known)}
+    fidx = {j: k for k, j in enumerate(free)}
+
+    def residuals(x):
+        Tx, dx, Q = T_from_vec(x[:6]), x[6:9], x[9:].reshape(-1, 3)
+        tip = p + np.einsum("nij,j->ni", R, dx)
+        r = np.empty((n, 3))
+        for i in range(n):
+            r[i] = (apply_T(Tx, tip[i]) - PW[kidx[g[i]]]) if g[i] in kidx else (tip[i] - Q[fidx[g[i]]])
+        return np.r_[(r / sig[:, None]).ravel(), dx / tool_prior_sigma]
+
+    sol = least_squares(residuals, np.r_[vec_from_T(T), d, Q0.ravel()], x_scale="jac")
+    T, d = T_from_vec(sol.x[:6]), sol.x[6:9]
+    res_vec = (sol.fun[:3 * n].reshape(n, 3)) * sig[:, None]
+    res = np.linalg.norm(res_vec, axis=1)
     rms = float(np.sqrt(np.mean(res ** 2)))
-    iu = np.triu_indices(n, 1)
-    dB = np.linalg.norm(pB[:, None] - pB[None], axis=2)[iu]
-    dW = np.linalg.norm(pW[:, None] - pW[None], axis=2)[iu]
+    J = sol.jac
+    s2 = max(1.0, 2.0 * sol.cost / max(1, J.shape[0] - J.shape[1]))
+    cov_d = (np.linalg.pinv(J.T @ J) * s2)[6:9, 6:9]
+    tool_sigma = float(np.sqrt(max(np.linalg.eigvalsh(cov_d).max(), 0.0)))
+    tips = p + np.einsum("nij,j->ni", R, d)
+    tipg = np.array([tips[g == j].mean(0) for j in known])
+    warnings, notes, fail = [], [], False
+    nk = len(known)
+    iu = np.triu_indices(nk, 1)
+    dB = np.linalg.norm(tipg[:, None] - tipg[None], axis=2)[iu]
+    dW = np.linalg.norm(PW[:, None] - PW[None], axis=2)[iu]
     side_err = float(np.abs(dB - dW).max())
     order = "ok"
-    if n <= 6 and rms > 1e-3 * ARM_TOUCH_MM[0]:
+    rms_pts = float(np.sqrt(np.mean(np.sum((apply_T(T, tipg) - PW) ** 2, axis=1))))
+    if nk <= 6 and rms_pts > 1e-3 * ARM_TOUCH_MM[0]:
         from itertools import permutations
-        best = min(permutations(range(n)), key=lambda q: np.sqrt(np.mean(np.sum(
-            (apply_T(kabsch(pB, pW[list(q)]), pB) - pW[list(q)]) ** 2, axis=1))))
-        q = list(best)
-        rms_q = float(np.sqrt(np.mean(np.sum((apply_T(kabsch(pB, pW[q]), pB) - pW[q]) ** 2, axis=1))))
-        if q != list(range(n)) and rms_q < 0.5 * rms:
-            order = "the touches fit as " + ", ".join(f"{labels[k]}->{labels[j]}" for k, j in enumerate(q) if k != j)
-            warnings.append(f"touch order looks wrong: {order} (fit {1e3 * rms_q:.1f} vs {1e3 * rms:.1f} mm)")
+
+        def fit_rms(q):
+            return float(np.sqrt(np.mean(np.sum((apply_T(kabsch(tipg, PW[list(q)]), tipg) - PW[list(q)]) ** 2, axis=1))))
+        best = list(min(permutations(range(nk)), key=fit_rms))
+        if best != list(range(nk)) and fit_rms(best) < 0.5 * rms_pts:
+            kn = [names[j] for j in known]
+            order = "the touches fit as " + ", ".join(f"{kn[k]}->{kn[j]}" for k, j in enumerate(best) if k != j)
+            warnings.append(f"touch order looks wrong: {order} (fit {1e3 * fit_rms(best):.1f} vs {1e3 * rms_pts:.1f} mm)")
             fail = True
-    # marker offset + camera check of the touched corners
+    # marker offset (relative to the tip, in E) + camera check of the touched corners
     offs, corner_check = [], []
-    for k, m in enumerate(markers):
+    for i, m in enumerate(markers):
         if m is None:
-            corner_check.append(f"{labels[k]}: sticker not seen")
+            corner_check.append(f"{labels[i]}: sticker not seen")
             continue
-        R_W_E = T[:3, :3] @ Ts[k][:3, :3]
-        offs.append(R_W_E.T @ (np.asarray(m.p_W) - pW[k]))
-        if corners_W is not None:
+        R_W_E = T[:3, :3] @ R[i]
+        offs.append(R_W_E.T @ (np.asarray(m.p_W) - apply_T(T, tips[i])))
+        if corners_W is not None and g[i] in kidx:
             C = np.asarray(corners_W)
-            is_corner = np.where(np.linalg.norm(C - pW[k], axis=1) < 1e-6)[0]
+            is_corner = np.where(np.linalg.norm(C - PW[kidx[g[i]]], axis=1) < 1e-6)[0]
             if len(is_corner):
                 j = int(np.argmin(np.linalg.norm(C[:, :2] - np.asarray(m.p_W)[:2], axis=1)))
                 if j != is_corner[0]:
-                    corner_check.append(f"{labels[k]}: sticker seen nearest corner {j + 1}")
-                    warnings.append(f"{labels[k]}: the camera sees the sticker nearest corner {j + 1}: wrong corner "
+                    corner_check.append(f"{labels[i]}: sticker seen nearest corner {j + 1}")
+                    warnings.append(f"{labels[i]}: the camera sees the sticker nearest corner {j + 1}: wrong corner "
                                     "touched, or the camera calibration is turned by 180 deg (check camera_dir_W)")
                     fail = True
                 else:
-                    corner_check.append(f"{labels[k]}: ok")
+                    corner_check.append(f"{labels[i]}: ok")
     if offs:
         offs = np.array(offs)
         offset = np.median(offs, axis=0)
@@ -249,13 +353,31 @@ def solve_arm_touch(touches: list[ArmObservation], markers: list[ArmObservation 
                         "offset (cut with --no-vision, check the hover test carefully)")
     if side_err > 0.003:
         notes.append(f"distances between touched points differ from the known ones by up to {1e3 * side_err:.1f} mm")
+    tilted = [k for k, v in tilt.items() if v > 3.0]
+    if not tilted:
+        notes.append("no tilted touches: tool length not calibrated; the instrument must keep its touch orientation "
+                     "(the safety layer limits turning)")
+    elif tool_sigma > TOOL_SIGMA_MM[0] * 1e-3:
+        warnings.append(f"tool length known only to +-{1e3 * tool_sigma:.1f} mm: tilt more (15-25 deg, two "
+                        "different directions) at the corners")
+    worst = int(np.argmax(res))
+    if res[worst] > 3 * max(rms, 5e-4) and n > 4:
+        notes.append(f"largest residual {1e3 * res[worst]:.1f} mm at {labels[worst]} (slipped?)")
     status = "FAIL" if fail else grade(1e3 * rms, ARM_TOUCH_MM)
-    if status == "OK" and not len(offs):
+    if status == "OK" and (not len(offs) or (tilted and tool_sigma > TOOL_SIGMA_MM[1] * 1e-3)):
         status = "WARN"
-    cal = ArmCalibration(T, offset)
-    cal.stats = {"method": "touch", "n": n, "n_touch": n, "n_marker": len(offs), "rms_mm": 1e3 * rms,
-                 "touch_rms_mm": 1e3 * rms, "max_mm": 1e3 * float(res.max()), "side_err_mm": 1e3 * side_err,
-                 "residual_mm": {labels[k]: 1e3 * float(res[k]) for k in range(n)},
+    first = [int(np.where(g == j)[0][0]) for j in known]
+    from scipy.spatial.transform import Rotation as _Rot
+    R_ref = _Rot.from_matrix(R[first]).mean().as_matrix()
+    cal = ArmCalibration(T, offset, tool_offset_E=tool0 + d, R_ref_B=R_ref, tool_cov=cov_d)
+    cal.stats = {"method": "touch", "n": n, "n_touch": n, "n_points": len(names), "n_marker": len(offs),
+                 "rms_mm": 1e3 * rms, "touch_rms_mm": 1e3 * rms, "max_mm": 1e3 * float(res.max()),
+                 "side_err_mm": 1e3 * side_err,
+                 "residual_mm": [[labels[i], round(1e3 * float(res[i]), 2)] for i in range(n)],
+                 "tilt_deg": {k: round(v, 1) for k, v in tilt.items()},
+                 "tool_offset_mm": (1e3 * (tool0 + d)).round(2).tolist(), "tool_delta_mm": (1e3 * d).round(2).tolist(),
+                 "tool_sigma_mm": round(1e3 * tool_sigma, 2), "tool_std_mm": (1e3 * np.sqrt(np.diag(cov_d))).round(2).tolist(),
+                 "tool_calibrated": bool(tilted) and tool_sigma <= TOOL_SIGMA_MM[1] * 1e-3,
                  "marker_spread_mm": None if spread is None else 1e3 * spread, "order_check": order,
                  "corner_check": corner_check, "corrected": False, "status": status,
                  "warnings": warnings, "notes": notes}

@@ -18,6 +18,11 @@ Checks (limits: ``SafetyLimits``, config section "safety")
              sponge, top + side_clearance beside it (the knife cannot reach the plate); tips of
              two registered arms at least min_tip_distance apart
   force      summed load cells > f_max (after force calibration): only upward moves pass
+  tool       the registration holds exactly at the touch orientation; turned by R, an uncertain
+             tool length moves the real tip by (R - R_ref) eps. Orientations whose 3-sigma tip
+             error exceeds tool_err_max are refused (turning back and straight-up moves pass):
+             with tilted corner touches this allows any turn the cut needs, without them almost
+             none. set_tool() changes the tool point (the arm driver's software TCP).
 Region checks (box, floor, distance) let through any move that does not make the violation
 worse, so an arm that starts outside can always be brought back.
 
@@ -38,7 +43,7 @@ import numpy as np
 
 from .calibration import ArmCalibration, ForceCalibration, RigCalibration
 from .geometry import apply_T, make_T
-from .io.base import SafetyError
+from .io.base import SafetyError, tool_frame
 from .sponge_pose import SpongeModel
 
 DT = 0.01
@@ -66,6 +71,8 @@ class SafetyLimits:
     min_tip_distance: float = 0.02      # between the tips of two registered arms [m]
     stream_window: float = 0.25         # commands closer in time than this form one stream [s]
     jog_max: float = 0.005              # largest operator jog [m]
+    tool_err_max: float = 0.004         # 3-sigma tip error allowed from the tool-length uncertainty [m]
+                                        # (the floor leaves 9 mm above the plate under a 21 mm sponge)
 
     @staticmethod
     def from_json(d: dict | None) -> SafetyLimits:
@@ -130,6 +137,28 @@ class SafeArm:
     def reset_fault(self) -> None:
         self.fault, self.last_cmd = "", None
 
+    def command_origin(self) -> np.ndarray | None:
+        """The last commanded pose while commands stream (a new path should continue from it)."""
+        if self.last_cmd is not None and self.rig.now() - self.t_last <= self.rig.limits.stream_window:
+            return self.last_cmd.copy()
+        return None
+
+    @property
+    def tool_E(self) -> np.ndarray:
+        return np.array(getattr(self.arm, "tool_E", np.zeros(3)), float)
+
+    def set_tool(self, d_E) -> None:
+        """Move the tool point of the arm driver (software TCP); poses are re-expressed with it."""
+        fn = getattr(self.arm, "set_tool", None)
+        if fn is None:
+            raise SafetyError(f"{self.name}: the arm driver has no tool setting (set_tool)")
+        shift = np.asarray(d_E, float) - self.tool_E
+        fn(d_E)
+        self.T_start = tool_frame(self.T_start, shift)
+        if self.virtual is not None:
+            self.virtual = tool_frame(self.virtual, shift)
+        self.last_cmd = None                  # next command is checked against the measured pose
+
     # ------------------------------------------------------------ frames
     def to_W(self, p_B: np.ndarray) -> np.ndarray:
         p = apply_T(self.acal.T_W_B, p_B)
@@ -167,6 +196,14 @@ class SafeArm:
                 raise SafetyError(f"{name}: speed {step / dt * 1e3:.0f} mm/s > {self.v_max * 1e3:.0f} mm/s")
             if ang > 1.5 * self.w_max * dt + 1e-3:
                 raise SafetyError(f"{name}: turn rate {np.degrees(ang / dt):.0f} deg/s > {lim.w_max_deg:.0f} deg/s")
+        if self.acal is not None and self.acal.R_ref_B is not None:
+            e_new, e_ref = self.acal.tool_tip_error(R), self.acal.tool_tip_error(ref[:3, :3])
+            dp_W = self.acal.T_W_B[:3, :3] @ (T[:3, 3] - ref[:3, 3])
+            up = ang < np.radians(0.1) and dp_W[2] > 0.7 * float(np.linalg.norm(dp_W))     # mostly upward, no turn
+            if e_new > lim.tool_err_max and not (e_new < e_ref - 1e-9 or up):
+                raise SafetyError(f"{name}: instrument turned {np.degrees(rotation_angle(self.acal.R_ref_B, R)):.0f} deg "
+                                  f"from its touch orientation: tip uncertain by {e_new * 1e3:.1f} mm (tool length "
+                                  f"+-{self.acal.tool_sigma * 1e3:.1f} mm); turn back or calibrate with tilted touches")
         for label, viol in self.rig.regions(self):
             before, after = viol(ref[:3, 3]), viol(T[:3, 3])
             if after > 1e-6 and after > before + 1e-6:
@@ -207,6 +244,7 @@ class SafeRig:
                 self.on_calibration("force", None, cal.force)
             for k, a in cal.arms.items():
                 if k in self.arms and a.stats.get("status") != "FAIL":
+                    self.arms[k].set_tool(a.tool_offset_E)
                     self.on_calibration("arm", k, a)
 
     # ------------------------------------------------------------ RigIO

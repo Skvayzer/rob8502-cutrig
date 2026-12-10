@@ -14,6 +14,39 @@ class SafetyError(RuntimeError):
     """A command or a sensor reading was refused for safety; the refused command was not sent."""
 
 
+MAX_TOOL = 1.0                  # longest accepted tool offset [m] (Nova 2 reach is 0.625 m)
+
+
+def tool_frame(T: np.ndarray, d_E: np.ndarray) -> np.ndarray:
+    """T·Trans(d_E): the frame at point d_E of frame T, same orientation (new array)."""
+    out = np.array(T, float)
+    out[:3, 3] = out[:3, 3] + out[:3, :3] @ np.asarray(d_E, float)
+    return out
+
+
+class ToolOffset:
+    """Software tool point for an arm driver, like the tool (TCP) setting of a robot controller.
+
+    The driver reports and takes poses of the frame E its controller gives (the flange, or the
+    controller's own tool). After ``set_tool(d_E)`` it reports and takes E·Trans(d_E) instead,
+    so the rest of the code works with the instrument tip. d_E comes from the tilted corner
+    touches (calibration.solve_arm_touch) and is stored as ArmCalibration.tool_offset_E.
+    """
+    tool_E = np.zeros(3)        # replaced, never mutated in place, by set_tool
+
+    def set_tool(self, d_E) -> None:
+        d = np.asarray(d_E, float).reshape(3)
+        if not np.all(np.isfinite(d)) or np.linalg.norm(d) > MAX_TOOL:
+            raise ValueError(f"tool offset {d} m is not finite or longer than {MAX_TOOL} m")
+        self.tool_E = d.copy()
+
+    def to_tool(self, T_raw: np.ndarray) -> np.ndarray:
+        return tool_frame(T_raw, self.tool_E)
+
+    def from_tool(self, T_tool: np.ndarray) -> np.ndarray:
+        return tool_frame(T_tool, -self.tool_E)
+
+
 class ArmIO(Protocol):
     name: str
 
@@ -22,6 +55,8 @@ class ArmIO(Protocol):
 
     def servo_cp(self, T_B_E: np.ndarray) -> None:
         """Stream a Cartesian set-point in the arm base frame (small steps, called every control tick)."""
+
+    # Optional (ToolOffset): tool_E (current software tool offset in E [m]) and set_tool(d_E).
 
 
 class StereoIO(Protocol):

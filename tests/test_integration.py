@@ -59,6 +59,9 @@ def test_calibration_procedure_meets_thresholds(calibration, truth):
     assert abs(cal.surface.z(0, 0) - (truth.top - TOP_OFFSET)) < 8e-4
     for name, a in cal.arms.items():
         assert a.stats["rms_mm"] < 1.5, name
+        assert a.stats["tool_calibrated"], name                          # tilted touches found the tool length
+        # default truth has a 1 % FK scale error + 0.8 mm sag (unmodelled): tool length to ~3 mm
+        assert np.linalg.norm(a.tool_offset_E - truth.arms[name].tool_E) < 3e-3, name
     c = cal.force.compliance["cutter"]
     assert 0.3 * truth.arms["cutter"].compliance < c < 2.0 * truth.arms["cutter"].compliance
 

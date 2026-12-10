@@ -29,6 +29,7 @@ signal.signal(signal.SIGINT, signal.default_int_handler)
 from cutrig.calibration import ForceCalibration, RigCalibration
 from cutrig.config import load_rig_config
 from cutrig.procedure import (
+    apply_tools,
     calibrate,
     step_arm,
     step_camera,
@@ -59,6 +60,7 @@ def main() -> int:
                 print(f"{out} missing: run all steps first")
                 return 1
             cal = RigCalibration.load(out)
+            apply_tools(rig, cal)                      # tool points (instrument tips) from the calibration
             if args.step == "camera":
                 cal.T_W_C, cal.stats["camera"] = step_camera(rig, cfg)
             elif args.step == "arm":

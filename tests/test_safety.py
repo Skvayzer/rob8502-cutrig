@@ -100,7 +100,8 @@ def test_refuses_below_floor_after_registration(safe_calibration, truth):
             arm.servo_cp(make_T(T[:3, :3], p))
             rig.step(0.01)
     assert "floor" in rig.refusals[-1]["reason"], rig.refusals[-1]
-    tip_z = acal.tip_W(rig.rig.arms["cutter"].T_B_E_cmd)[2]
+    inner = rig.rig.arms["cutter"]
+    tip_z = acal.tip_W(inner.to_tool(inner.T_B_E_cmd))[2]               # last pose sent, at the tool point
     assert floor - 5e-4 < tip_z < floor + 5e-4                         # stopped at the floor, not before
 
 
@@ -121,3 +122,32 @@ def test_limits_reject_unknown_keys_and_bad_values():
         SafetyLimits.from_json({"v_maxx": 0.01})
     with pytest.raises(ValueError):
         SafetyLimits.from_json({"v_max": -0.01})
+
+
+def test_tool_rule_refuses_turns_that_move_an_uncertain_tip(truth):
+    from scipy.spatial.transform import Rotation
+
+    from cutrig.calibration import ArmCalibration
+    from cutrig.procedure import servo_path
+    rig = SafeRig(VirtualRigIO(truth, seed=9))
+    arm = rig.arms["cutter"]
+    T0 = arm.measured_cp()
+    cov = 1e-10 * np.eye(3) + 0.05 ** 2 * np.diag([0.0, 0.0, 1.0])     # tool length known to +-5 cm (along z_E)
+    acal = ArmCalibration(truth.arms["cutter"].T_W_B, np.zeros(3), R_ref_B=T0[:3, :3], tool_cov=cov)
+    rig.on_calibration("arm", "cutter", acal)
+
+    def turn(axis_B, deg):
+        R = Rotation.from_rotvec(np.radians(deg) * np.asarray(axis_B)).as_matrix() @ T0[:3, :3]
+        servo_path(rig, arm, arm.measured_cp(), make_T(R, T0[:3, 3]), speed=0.01)
+    turn(T0[:3, 2], 10)                     # roll about the shaft: the unknown length cannot move the tip
+    assert rig.refusals == []
+    with pytest.raises(SafetyError, match="turned"):
+        turn(T0[:3, 0], 10)                 # lean: tip moves by ~ angle x 5 cm -> refused at ~4 mm (3 sigma)
+    rig.step(0.3)                           # stream over: the next command is checked from the measured pose
+    R_far = Rotation.from_rotvec(np.radians(15) * T0[:3, 0]).as_matrix() @ T0[:3, :3]
+    rig.on_calibration("arm", "cutter", ArmCalibration(acal.T_W_B, np.zeros(3), R_ref_B=R_far, tool_cov=cov))
+    T = arm.measured_cp()                   # now ~15 deg off the touch orientation: tip uncertain by cm
+    side_B, up_B = acal.T_W_B[:3, :3].T @ np.array([0.001, 0.0, 0.0]), acal.T_W_B[:3, :3].T @ np.array([0.0, 0.0, 0.001])
+    with pytest.raises(SafetyError, match="turned"):
+        arm.servo_cp(make_T(T[:3, :3], T[:3, 3] + side_B))         # sideways with an unknown tip: refused
+    arm.servo_cp(make_T(T[:3, :3], T[:3, 3] + up_B))               # straight up is always allowed

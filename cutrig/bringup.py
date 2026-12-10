@@ -19,7 +19,7 @@ import numpy as np
 from .calibration import RigCalibration
 from .geometry import apply_T, inv_T, make_T
 from .io.base import RigIO
-from .procedure import ProcedureConfig, servo_path
+from .procedure import ProcedureConfig, apply_tools, servo_path
 from .sponge_pose import SpongePoseError, corners_W
 from .sponge_pose import estimate as estimate_sponge_pose
 from .vision import locate_blobs
@@ -208,6 +208,7 @@ def hover_test(rig: RigIO, cfg: ProcedureConfig, cal: RigCalibration, name: str,
                v: float = 0.008, confirm: Callable[[str], bool] | None = None, tol: float = 0.002) -> dict:
     """Tip to each height above each point (default: the 4 top corners), stereo check, back home."""
     arm, acal = rig.arms[name], cal.arms[name]
+    apply_tools(rig, cal, [name])                     # tool point (instrument tip) from the calibration
     top = float(cfg.sponge.size[2])
     if points is None:
         points = [(f"corner {k + 1}", c) for k, c in enumerate(corners_W(cfg.sponge))]

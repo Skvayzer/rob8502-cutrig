@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from ..geometry import apply_T, inv_T, make_T
+from ..io.base import ToolOffset, tool_frame
 from .truth import CELL_XY, SPONGE_SIZE, ArmTruth, RigTruth
 
 MARK_COLORS = {"A": (40, 200, 40), "B": (220, 60, 20)}      # BGR: green start, blue end
@@ -40,7 +41,10 @@ def tool_pose_W(tip_W: np.ndarray, rcm_W: np.ndarray, roll: float = 0.0, tilt: n
     return make_T(np.c_[x, y, z], tip_W)
 
 
-class VirtualArm:
+class VirtualArm(ToolOffset):
+    """Reports and takes poses of its frame E (+ the software tool offset); the real tip is at
+    truth.tool_E in E, which only the calibration (tilted touches) can find."""
+
     def __init__(self, truth: ArmTruth, rng: np.random.Generator, noise: float = 0.0001):
         self.t, self.rng, self.noise = truth, rng, noise
         self.T_B_E_cmd = None
@@ -66,24 +70,23 @@ class VirtualArm:
         return out
 
     def true_pose_W(self) -> np.ndarray:
-        """Where the instrument really is: FK error + compliance deflection under load."""
-        T = self.t.T_W_B @ self._undistort(self.T_B_E_cmd)
-        T = T.copy()
+        """Where the instrument tip really is: FK error, tool length, compliance deflection under load."""
+        T = tool_frame(self.t.T_W_B @ self._undistort(self.T_B_E_cmd), self.t.tool_E)
         T[:3, 3] += self.t.compliance * self.force_on_tool_W
         return T
 
     def servo_cp(self, T_B_E: np.ndarray) -> None:
-        self.T_B_E_cmd = np.array(T_B_E, float)
+        self.T_B_E_cmd = self.from_tool(np.array(T_B_E, float))
 
     def measured_cp(self) -> np.ndarray:
         """FK reading (assumes the joint servo tracks the command; encoder noise added)."""
-        T = self.T_B_E_cmd.copy()
+        T = self.to_tool(self.T_B_E_cmd)
         T[:3, 3] += self.noise * self.rng.standard_normal(3)
         return T
 
-    def place_true(self, T_W_E: np.ndarray) -> None:
-        """Put the instrument at a TRUE world pose (sim only), as a hand-guided arm would be."""
-        self.T_B_E_cmd = self._distort(inv_T(self.t.T_W_B) @ T_W_E)
+    def place_true(self, T_W_tip: np.ndarray) -> None:
+        """Put the instrument tip at a TRUE world pose (sim only), as a hand-guided arm would be."""
+        self.T_B_E_cmd = self._distort(inv_T(self.t.T_W_B) @ tool_frame(T_W_tip, -self.t.tool_E))
 
 
 class LoadCells:

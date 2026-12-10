@@ -116,7 +116,7 @@ class URDF:
         if uri.startswith("package://"):
             pkg, rest = uri[len("package://"):].split("/", 1)
             return str(self.package_dirs[pkg] / rest)
-        return uri[len("file://"):] if uri.startswith("file://") else uri
+        return uri.removeprefix("file://")
 
     def joint_value(self, name: str, q: dict[str, float]) -> float:
         j = self.joints[name]

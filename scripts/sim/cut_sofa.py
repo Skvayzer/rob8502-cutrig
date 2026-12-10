@@ -67,6 +67,7 @@ class Loop:
         self.renderer = StereoRenderer(truth, seed=seed) if use_vision else None
         self.hsv = HSVRange.from_json(DEFAULT_HSV["marker_cutter"])
         self.acal = cal.arms["cutter"]
+        self.arm.set_tool(self.acal.tool_offset_E)
         start = np.r_[ctrl.a_xy, TOP + 0.015]
         self.arm.place_true(tool_pose_W(start, truth.arms["cutter"].rcm_W))
         self.R_B_E = self.arm.measured_cp()[:3, :3]

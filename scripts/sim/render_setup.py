@@ -26,12 +26,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import pyvista as pv  # noqa: E402
-import trimesh  # noqa: E402
+import pyvista as pv
+import trimesh
+from urdf_fk import URDF
 
-from cutrig.geometry import make_T  # noqa: E402
-from cutrig.sim.truth import CELL_XY, MARK_A, MARK_B, SPONGE_SIZE, default_truth  # noqa: E402
-from urdf_fk import URDF  # noqa: E402
+from cutrig.geometry import make_T
+from cutrig.sim.truth import CELL_XY, MARK_A, MARK_B, SPONGE_SIZE, default_truth
 
 TWIN = ROOT.parent / "sofa-force-twin"
 COL = dict(scrub="#e68c3a", foam="#dcc07a", fixture="#1e2226", aluminium="#a9acae", table="#cfd8e3",

@@ -10,7 +10,7 @@ from .calibration import RigCalibration
 from .controller import CutController, CutParams, Measurement, Phase
 from .geometry import apply_T, make_T
 from .io.base import RigIO, SafetyError
-from .procedure import DT, servo_path
+from .procedure import DT, apply_tools, servo_path
 from .stereo import StereoCamera
 from .vision import HSVRange, locate_blobs
 
@@ -97,6 +97,7 @@ def run_cut(rig: RigIO, cal: RigCalibration, cam: StereoCamera, a_xy, b_xy, para
     if params.use_vision and acal.stats.get("n_marker", 1) == 0:
         raise SafetyError(f"{arm_name}: no tool-marker offset in the calibration (sticker never seen): "
                           "cut without vision or recalibrate")
+    apply_tools(rig, cal, [arm_name])                 # tool point (instrument tip) from the calibration
     surface = cal.surface.shifted(0.020) if dry_run else cal.surface
     if dry_run:
         from dataclasses import replace
