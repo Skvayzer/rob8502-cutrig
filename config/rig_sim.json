@@ -1,0 +1,21 @@
+{
+ "stereo": "sim/stereo.json",
+ "arms": [
+  "cutter",
+  "grasper"
+ ],
+ "sponge": {
+  "size_m": [
+   0.086,
+   0.071,
+   0.021
+  ],
+  "camera_dir_W": [
+   0.0,
+   -1.0
+  ]
+ },
+ "procedure": {
+  "probe_arm": "cutter"
+ }
+}

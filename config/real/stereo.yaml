@@ -1,0 +1,37 @@
+%YAML:1.0
+# TEMPLATE - replace with the given stereo calibration (cv2.stereoCalibrate names). T in mm here (stereo_units).
+size: !!opencv-matrix
+   rows: 1
+   cols: 2
+   dt: d
+   data: [1280, 720]
+K1: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [950., 0., 640., 0., 950., 360., 0., 0., 1.]
+D1: !!opencv-matrix
+   rows: 1
+   cols: 5
+   dt: d
+   data: [0., 0., 0., 0., 0.]
+K2: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [950., 0., 640., 0., 950., 360., 0., 0., 1.]
+D2: !!opencv-matrix
+   rows: 1
+   cols: 5
+   dt: d
+   data: [0., 0., 0., 0., 0.]
+R: !!opencv-matrix
+   rows: 3
+   cols: 3
+   dt: d
+   data: [1., 0., 0., 0., 1., 0., 0., 0., 1.]
+T: !!opencv-matrix
+   rows: 3
+   cols: 1
+   dt: d
+   data: [-60., 0., 0.]

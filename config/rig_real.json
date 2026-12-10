@@ -1,0 +1,92 @@
+{
+ "_comment": "Real testbed. Fill in: stereo file (given calibration), sponge size (x = long side), camera_dir_W (rough direction sponge -> camera in W; W x = long side, so this picks which end is +x), ROS topics. No fiducials. Optional 'touch_points_W': {arm: [[x,y,z],...]}. Paths relative to this file.",
+ "stereo": "real/stereo.yaml",
+ "stereo_units": "mm",
+ "arms": [
+  "cutter",
+  "grasper"
+ ],
+ "procedure": {
+  "probe_arm": "cutter",
+  "sweep_half": 0.02,
+  "sweep_n": 40,
+  "sweep_tilt_deg": 20.0,
+  "f_contact": 0.06,
+  "press_depth": 0.003,
+  "press_speed": 0.002,
+  "weights_N": [
+   [
+    0.981,
+    [
+     0.0,
+     0.0
+    ]
+   ],
+   [
+    0.981,
+    [
+     0.025,
+     0.02
+    ]
+   ],
+   [
+    0.981,
+    [
+     -0.025,
+     -0.02
+    ]
+   ],
+   [
+    1.962,
+    [
+     0.02,
+     -0.015
+    ]
+   ]
+  ],
+  "sweep_roll_deg": 60.0
+ },
+ "hsv": {},
+ "ros": {
+  "arms": {
+   "cutter": {
+    "measured_cp": "/PSM1/measured_cp",
+    "servo_cp": "/PSM1/servo_cp",
+    "position_scale": 1.0,
+    "max_step": 0.002
+   },
+   "grasper": {
+    "measured_cp": "/PSM2/measured_cp",
+    "servo_cp": "/PSM2/servo_cp",
+    "position_scale": 1.0,
+    "max_step": 0.002
+   }
+  },
+  "stereo": {
+   "left": "/stereo/left/image_raw",
+   "right": "/stereo/right/image_raw",
+   "compressed": false,
+   "max_sync_s": 0.02
+  },
+  "force": {
+   "topic": "/loadcells/raw",
+   "type": "Float32MultiArray"
+  }
+ },
+ "cut": {
+  "depth": 0.005,
+  "v_cut": 0.003,
+  "f_abort": 5.0
+ },
+ "sponge": {
+  "size_m": [
+   0.086,
+   0.071,
+   0.021
+  ],
+  "camera_dir_W": [
+   0.0,
+   -1.0
+  ]
+ }
+}

@@ -1,0 +1,52 @@
+{
+ "stereo": "sim/stereo.json",
+ "arms": [
+  "cutter",
+  "grasper"
+ ],
+ "procedure": {
+  "probe_arm": "cutter"
+ },
+ "ros": {
+  "arms": {
+   "cutter": {
+    "measured_cp": "/PSM1/measured_cp",
+    "servo_cp": "/PSM1/servo_cp",
+    "position_scale": 1.0,
+    "max_step": 0.002
+   },
+   "grasper": {
+    "measured_cp": "/PSM2/measured_cp",
+    "servo_cp": "/PSM2/servo_cp",
+    "position_scale": 1.0,
+    "max_step": 0.002
+   }
+  },
+  "stereo": {
+   "left": "/stereo/left/image_raw",
+   "right": "/stereo/right/image_raw",
+   "compressed": false,
+   "max_sync_s": 0.02
+  },
+  "force": {
+   "topic": "/loadcells/raw",
+   "type": "Float32MultiArray"
+  }
+ },
+ "cut": {
+  "depth": 0.004,
+  "v_cut": 0.004
+ },
+ "_comment": "Simulated rig over ROS2 (scripts/sim/ros_fake_rig.py): same topics as rig_real.json",
+ "sponge": {
+  "size_m": [
+   0.086,
+   0.071,
+   0.021
+  ],
+  "camera_dir_W": [
+   0.0,
+   -1.0
+  ]
+ }
+}

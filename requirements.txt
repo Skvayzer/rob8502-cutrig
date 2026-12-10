@@ -1,0 +1,10 @@
+# core (calibration, controller, virtual rig, tests)
+numpy>=1.24
+scipy>=1.10
+opencv-contrib-python-headless>=4.7
+pytest>=7
+# plots and demo video
+matplotlib>=3.7
+pyvista>=0.42
+imageio[ffmpeg]>=2.31
+# SOFA 25.12 (cut_sofa.py) comes from the sofa-force-twin conda env; ROS2 (scripts/real) from a sourced ROS2 install

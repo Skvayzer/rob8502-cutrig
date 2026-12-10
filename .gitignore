@@ -1,0 +1,13 @@
+# run outputs (calibration results, SOFA runs, frames, videos): regenerate with scripts/sim/*
+outputs/
+config/rig_calibration.json
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+
+# Claude Code / oh-my-claudecode local state
+.omc/
+.claude/
