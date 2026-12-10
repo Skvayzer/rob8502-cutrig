@@ -82,7 +82,8 @@ class CutScene:
             ids = surf["vtkOriginalPointIds"]
             c = surf.cell_centers().points
             scrub = c[:, 2] > 0.0149
-            wall = np.abs(c[:, 0] - self.kerf_x) < 0.0016                  # faces opened by the cut
+            nx = np.abs(surf.compute_normals(cell_normals=True, point_normals=False)["Normals"][:, 0])
+            wall = (np.abs(c[:, 0] - self.kerf_x) < 0.0016) & (nx > 0.7)    # slot walls opened by the cut
             col = np.where(scrub[:, None], [230, 140, 58], [220, 192, 122])
             col = np.where(wall[:, None], (col * 0.55).astype(int), col)
             surf.cell_data["col"] = col.astype(np.uint8)
